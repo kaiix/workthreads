@@ -85,7 +85,7 @@ cdAfterAdd = true
 
 By default, `wt` infers the base from the repository. Set `defaults.base` to choose a ref or pass `--base` for one command. To override a global base and use inference in this repo, set `base = ""` in `wt.toml`.
 
-Ignored and untracked files (including files like `.env`) are copied by default. Set `copyLocal = false` to opt out, or use `copyExclude = [".venv/", "node_modules/", ".cache/"]` to omit selected files from every copy mode. Each entry uses root-level Git-ignore semantics, including directory patterns, `**`, and ordered `!` negation. Repo config replaces the global exclusion array.
+Ignored and untracked files (including files like `.env`) are copied by default. Set `copyLocal = false` to opt out, use `copyExclude = [".venv/", "node_modules/", ".cache/"]` to omit selected files from every copy mode, or use `symlinkLocal = [".local"]` to symlink repo-relative paths directly to the main worktree for zero-copy sharing across worktrees. Each `copyExclude` entry uses root-level Git-ignore semantics, including directory patterns, `**`, and ordered `!` negation. Repo config replaces global arrays.
 
 Create a worktree:
 

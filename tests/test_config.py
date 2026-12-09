@@ -11,6 +11,7 @@ EXPECTED_BUILTIN_DEFAULTS = {
     "defaults.fetch": "true",
     "defaults.copyLocal": "true",
     "defaults.copyExclude": "[]",
+    "defaults.symlinkLocal": "[]",
     "defaults.deleteBranch": "true",
     "shell.cdAfterAdd": "true",
 }
@@ -68,6 +69,7 @@ def test_config_init_path_and_edit_use_config_files(tmp_path: Path, wt_env: dict
     assert "fetch = true" in config_lines
     assert "copyLocal = true" in config_lines
     assert "copyExclude = []" in config_lines
+    assert "symlinkLocal = []" in config_lines
     assert "deleteBranch = true" in config_lines
     assert "cdAfterAdd = true" in config_lines
 
@@ -145,3 +147,26 @@ def test_add_rejects_non_array_copy_exclude_config(tmp_path: Path, wt_env: dict[
 
     assert result.returncode == 2
     assert "defaults.copyExclude must be an array of strings" in result.stderr
+
+
+def test_config_set_validates_symlink_local_paths(tmp_path: Path, wt_env: dict[str, str]) -> None:
+    repo = init_repo(tmp_path / "repo")
+
+    valid = run_wt(
+        ["config", "set", "defaults.symlinkLocal", '[".local", "api/target"]'],
+        cwd=repo,
+        env=wt_env,
+    )
+    assert valid.returncode == 0, valid.stderr
+    assert run_wt(["config", "get", "defaults.symlinkLocal"], cwd=repo, env=wt_env).stdout.strip() == '[".local", "api/target"]'
+
+    for bad_value in ('[1]', '["../outside"]', '["/.local"]', '[".git"]'):
+        invalid = run_wt(
+            ["config", "set", "defaults.symlinkLocal", bad_value],
+            cwd=repo,
+            env=wt_env,
+        )
+        assert invalid.returncode == 2, bad_value
+
+    unchanged = run_wt(["config", "get", "defaults.symlinkLocal"], cwd=repo, env=wt_env)
+    assert unchanged.stdout.strip() == '[".local", "api/target"]'

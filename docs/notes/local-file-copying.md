@@ -44,3 +44,18 @@ copyExclude = [".venv/", "node_modules/", "*.log"]
 ```
 
 Patterns filter source paths before copying. Ordered `!` negation follows normal Git ignore rules but cannot re-enable built-in safety exclusions. Repo config replaces the global exclusion array. See [local copy exclusions](copy-exclusions.md) for the full contract and implementation details.
+
+## Shared symlinks (`defaults.symlinkLocal`)
+
+Use `defaults.symlinkLocal` for local directories or files (such as `.local`) that should be shared across worktrees in O(1) time instead of copied on creation and synced back on deletion:
+
+```toml
+[defaults]
+symlinkLocal = [".local"]
+```
+
+- Entries are repo-relative paths pointing to `repo.main_root / path` (even when `wt add` runs inside another linked worktree).
+- Listed paths are automatically excluded from all local-copy modes and skipped if absent in the main worktree.
+- Safety-reserved paths (`.git`, `.worktrees`, `.workthreads`, worktree roots) and paths escaping the repository (`..`, absolute paths) are rejected.
+- When a symlinked directory was ignored by a directory-only rule (such as `/.local/` in `.gitignore`) so Git would otherwise report the symlink as untracked, `wt` records an anchored `/path` rule in `.git/info/exclude` to keep linked worktrees clean.
+- Deleting a linked worktree unlinks only the symlink and preserves the main worktree's target.

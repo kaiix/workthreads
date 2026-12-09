@@ -17,6 +17,7 @@ BUILTIN_CONFIG: dict[str, dict[str, object]] = {
         "fetch": True,
         "copyLocal": True,
         "copyExclude": [],
+        "symlinkLocal": [],
         "deleteBranch": True,
     },
     "hooks": {
@@ -180,6 +181,9 @@ copyLocal = true
 
 # Git-ignore patterns omitted from all local-copy modes.
 copyExclude = []
+
+# Repo-relative paths symlinked to the main worktree instead of copied.
+symlinkLocal = []
 
 # Delete the local branch when deleting a worktree, even if it has unmerged commits.
 # Set to false to keep branches by default.

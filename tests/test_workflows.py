@@ -257,3 +257,116 @@ def test_add_copy_local_skips_existing_worktree_at_custom_path(tmp_path: Path, w
     assert add.returncode == 0, add.stderr
     assert not (destination / "scratch" / "previous").exists()
     assert (destination / "scratch" / "previous-notes.txt").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_add_and_delete_with_symlink_local_shares_files_keeps_status_clean_and_preserves_main(
+    tmp_path: Path,
+    wt_env: dict[str, str],
+) -> None:
+    repo = init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("/.local/\n.env.local\n", encoding="utf-8")
+    (repo / "wt.toml").write_text(
+        "[defaults]\n"
+        "fetch = false\n"
+        "copyLocal = true\n"
+        'symlinkLocal = [".local"]\n',
+        encoding="utf-8",
+    )
+    run_git(["add", ".gitignore"], cwd=repo)
+    run_git(["add", "-f", "wt.toml"], cwd=repo)
+    run_git(["commit", "-m", "configure symlinkLocal"], cwd=repo)
+
+    (repo / ".local").mkdir()
+    (repo / ".local" / "shared.txt").write_text("from-main\n", encoding="utf-8")
+    (repo / ".env.local").write_text("TOKEN=local\n", encoding="utf-8")
+
+    first = tmp_path / "threads" / "first"
+    add_first = run_wt(
+        ["add", "feature/first", "--base", "HEAD", "--path", str(first)],
+        cwd=repo,
+        env=wt_env,
+    )
+    assert add_first.returncode == 0, add_first.stderr
+    assert "copied: ignored=1 untracked=0" in add_first.stdout
+    assert "symlinked: 1" in add_first.stdout
+    assert add_first.stdout.splitlines()[-1] == str(first)
+    assert (first / ".local").is_symlink()
+    assert (first / ".local").readlink() == (repo / ".local").resolve()
+    assert (first / ".env.local").read_text(encoding="utf-8") == "TOKEN=local\n"
+    assert not (first / ".env.local").is_symlink()
+    assert run_git(["status", "--porcelain"], cwd=first).stdout == ""
+
+    (first / ".local" / "from-first.txt").write_text("artifact\n", encoding="utf-8")
+    assert (repo / ".local" / "from-first.txt").read_text(encoding="utf-8") == "artifact\n"
+
+    # Creating a second worktree from inside the first must still point directly to main_root.
+    second = tmp_path / "threads" / "second"
+    add_second = run_wt(
+        ["add", "feature/second", "--base", "HEAD", "--path", str(second)],
+        cwd=first,
+        env=wt_env,
+    )
+    assert add_second.returncode == 0, add_second.stderr
+    assert (second / ".local").is_symlink()
+    assert (second / ".local").readlink() == (repo / ".local").resolve()
+
+    # Deleting the first worktree without --force succeeds (status stayed clean) and preserves main/.local.
+    deleted = run_wt(["delete", "feature/first"], cwd=repo, env=wt_env)
+    assert deleted.returncode == 0, deleted.stderr
+    assert not first.exists()
+    assert (repo / ".local" / "shared.txt").read_text(encoding="utf-8") == "from-main\n"
+    assert (repo / ".local" / "from-first.txt").read_text(encoding="utf-8") == "artifact\n"
+    assert (second / ".local" / "from-first.txt").read_text(encoding="utf-8") == "artifact\n"
+
+
+def test_add_symlink_local_works_with_copy_disabled_and_nested_inside_copied_dir(
+    tmp_path: Path,
+    wt_env: dict[str, str],
+) -> None:
+    repo = init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("/.local/\n.env.local\n", encoding="utf-8")
+    (repo / "wt.toml").write_text(
+        "[defaults]\n"
+        "fetch = false\n"
+        "copyLocal = false\n"
+        'symlinkLocal = [".local"]\n',
+        encoding="utf-8",
+    )
+    run_git(["add", ".gitignore"], cwd=repo)
+    run_git(["add", "-f", "wt.toml"], cwd=repo)
+    run_git(["commit", "-m", "symlink without copyLocal"], cwd=repo)
+
+    (repo / ".local" / "shared").mkdir(parents=True)
+    (repo / ".local" / "shared" / "data.txt").write_text("shared\n", encoding="utf-8")
+    (repo / ".local" / "isolated.txt").write_text("isolated\n", encoding="utf-8")
+    (repo / ".env.local").write_text("TOKEN=local\n", encoding="utf-8")
+
+    only_symlink = tmp_path / "threads" / "only-symlink"
+    add_only = run_wt(
+        ["add", "feature/only-symlink", "--base", "HEAD", "--path", str(only_symlink)],
+        cwd=repo,
+        env=wt_env,
+    )
+    assert add_only.returncode == 0, add_only.stderr
+    assert (only_symlink / ".local").is_symlink()
+    assert not (only_symlink / ".env.local").exists()
+
+    # Nested symlinkLocal inside a copied ignored directory: sibling stays copied, target is symlinked.
+    (repo / "wt.toml").write_text(
+        "[defaults]\n"
+        "fetch = false\n"
+        "copyLocal = true\n"
+        'symlinkLocal = [".local/shared"]\n',
+        encoding="utf-8",
+    )
+    nested = tmp_path / "threads" / "nested-symlink"
+    add_nested = run_wt(
+        ["add", "feature/nested-symlink", "--base", "HEAD", "--path", str(nested)],
+        cwd=repo,
+        env=wt_env,
+    )
+    assert add_nested.returncode == 0, add_nested.stderr
+    assert not (nested / ".local").is_symlink()
+    assert (nested / ".local" / "isolated.txt").read_text(encoding="utf-8") == "isolated\n"
+    assert (nested / ".local" / "shared").is_symlink()
+    assert (nested / ".local" / "shared").readlink() == (repo / ".local" / "shared").resolve()

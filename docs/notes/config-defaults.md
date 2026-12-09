@@ -15,6 +15,7 @@ This note is the design record for built-in `wt` defaults, the generated `wt con
 | `defaults.fetch` | `true` | Keeps remote base refs fresh before creating a worktree. `--no-fetch` remains the one-command opt-out for offline or latency-sensitive cases. |
 | `defaults.copyLocal` | `true` | Brings ignored and untracked setup files into new worktrees automatically. |
 | `defaults.copyExclude` | `[]` | Lets users omit selected dependency directories, caches, logs, or other paths from every local-copy mode. |
+| `defaults.symlinkLocal` | `[]` | Repo-relative paths symlinked to the main worktree instead of copied, for zero-copy sharing across worktrees. |
 | `defaults.deleteBranch` | `true` | Retires the corresponding local branch when a worktree is deleted. Use `--keep-branch` to retain it. |
 | `shell.cdAfterAdd` | `true` | Matches the interactive shell workflow: after creating a worktree, the next likely action is to work inside it. This only takes effect when full shell integration is active. |
 
@@ -115,6 +116,7 @@ wt config set defaults.worktreesDir ../external-worktrees
 wt config set defaults.base origin/main
 wt config set defaults.copyLocal true
 wt config set defaults.copyExclude '[".venv/", "node_modules/", ".cache/"]'
+wt config set defaults.symlinkLocal '[".local"]'
 wt config set hooks.postCreate /absolute/path/to/post-create.sh
 wt config set shell.cdAfterAdd true
 wt config unset hooks.postCreate

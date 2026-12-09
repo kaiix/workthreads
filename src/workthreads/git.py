@@ -514,3 +514,35 @@ def files_matching_exclude_patterns(
         cwd=cwd,
     )
     return _parse_nul_paths(result.stdout)
+
+
+def _escape_gitignore_literal(posix_path: str) -> str:
+    escaped = posix_path.replace("\\", "\\\\")
+    for special in ("*", "?", "["):
+        escaped = escaped.replace(special, f"\\{special}")
+    return escaped
+
+
+def is_ignored(path: Path, cwd: Path | str) -> bool:
+    result = run_git(["check-ignore", "--quiet", "--", path.as_posix()], cwd=cwd, check=False)
+    return result.returncode == 0
+
+
+def ensure_info_exclude(repo_root: Path | str, relative_paths: Iterable[Path]) -> None:
+    patterns = [
+        f"/{_escape_gitignore_literal(path.as_posix())}"
+        for path in relative_paths
+        if path.parts
+    ]
+    if not patterns:
+        return
+    exclude_file = common_dir(repo_root) / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    existing_lines = set(existing.splitlines())
+    missing = [pattern for pattern in dict.fromkeys(patterns) if pattern not in existing_lines]
+    if not missing:
+        return
+    prefix = "" if not existing or existing.endswith("\n") else "\n"
+    with exclude_file.open("a", encoding="utf-8") as handle:
+        handle.write(prefix + "\n".join(missing) + "\n")

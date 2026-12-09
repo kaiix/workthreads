@@ -9,8 +9,15 @@ import pytest
 
 from conftest import init_repo, run_git
 from workthreads import copy as copy_module
-from workthreads.copy import CopySelection, copy_one, copy_selected_files, select_local_files
-from workthreads.errors import WTError
+from workthreads.copy import (
+    CopySelection,
+    copy_one,
+    copy_selected_files,
+    resolve_symlink_paths,
+    select_local_files,
+    symlink_local_paths,
+)
+from workthreads.errors import UsageError, WTError
 
 
 def test_select_and_copy_ignored_and_untracked_files(tmp_path: Path) -> None:
@@ -397,3 +404,43 @@ def test_darwin_directory_clone_preserves_symlinks_metadata_and_cow(tmp_path: Pa
     assert os.readlink(destination / "link_broken") == "/nonexistent/target"
     (destination / "sub" / "file.txt").write_text("changed", encoding="utf-8")
     assert (source / "sub" / "file.txt").read_text(encoding="utf-8") == "original"
+
+
+def test_resolve_symlink_paths_normalizes_deduplicates_and_rejects_invalid() -> None:
+    resolved = resolve_symlink_paths(
+        [".local/notes/", "./.local/", ".env", ".local"],
+        exclude_paths=(Path("threads"),),
+    )
+    assert resolved == (Path(".local"), Path(".env"))
+
+    for invalid in ("", ".", "/", "/.local", "../escape", "a/../b", ".git", ".worktrees", "threads/sub"):
+        with pytest.raises(UsageError):
+            resolve_symlink_paths([invalid], exclude_paths=(Path("threads"),))
+
+
+def test_symlink_local_paths_skips_missing_and_enforces_overwrite(tmp_path: Path) -> None:
+    main_root = tmp_path / "main"
+    destination = tmp_path / "worktree"
+    (main_root / "nested").mkdir(parents=True)
+    (main_root / "nested" / "config.json").write_text('{"v": 1}\n', encoding="utf-8")
+    (destination / "nested").mkdir(parents=True)
+    (destination / "nested" / "config.json").write_text("existing\n", encoding="utf-8")
+
+    linked_missing = symlink_local_paths(
+        main_root,
+        destination,
+        (Path("does-not-exist"),),
+        overwrite=False,
+    )
+    assert linked_missing == 0
+    assert not (destination / "does-not-exist").exists()
+
+    with pytest.raises(WTError, match="destination already exists while symlinking"):
+        symlink_local_paths(main_root, destination, (Path("nested/config.json"),), overwrite=False)
+
+    linked = symlink_local_paths(main_root, destination, (Path("nested/config.json"),), overwrite=True)
+    assert linked == 1
+    link_path = destination / "nested" / "config.json"
+    assert link_path.is_symlink()
+    assert link_path.resolve() == (main_root / "nested" / "config.json").resolve()
+    assert (main_root / "nested" / "config.json").read_text(encoding="utf-8") == '{"v": 1}\n'

@@ -260,6 +260,11 @@ def handle_add(args: argparse.Namespace) -> int:
     if not git.ref_exists(base, repo.main_root):
         raise UsageError(f"base ref does not exist: {base}", hint="pass --base <ref> or run git fetch")
 
+    symlink_paths = copy_module.resolve_symlink_paths(
+        config.get_str_list("defaults.symlinkLocal"),
+        exclude_paths=local_copy_exclude_paths(repo, config, source_root=repo.main_root),
+    )
+
     worktrees_dir = args.worktrees_dir
     if not worktrees_dir and not args.path:
         worktrees_dir = config.get_str("defaults.worktreesDir")
@@ -286,7 +291,7 @@ def handle_add(args: argparse.Namespace) -> int:
         repo.current_root,
         copy_ignored=copy_ignored,
         copy_untracked=copy_untracked,
-        exclude_paths=local_copy_exclude_paths(repo, config),
+        exclude_paths=(*local_copy_exclude_paths(repo, config), *symlink_paths),
         exclude_patterns=(
             config.get_str_list("defaults.copyExclude")
             if copy_ignored or copy_untracked
@@ -316,6 +321,15 @@ def handle_add(args: argparse.Namespace) -> int:
                 )
         else:
             copied = copy_module.CopyCounts()
+
+        symlinked = 0
+        if symlink_paths:
+            symlinked = copy_module.symlink_local_paths(
+                repo.main_root,
+                destination,
+                symlink_paths,
+                overwrite=args.overwrite,
+            )
 
         hook_result = hooks.HookResult(command=None, exit_code=None, skipped=True)
         if not args.skip_hooks:
@@ -356,6 +370,7 @@ def handle_add(args: argparse.Namespace) -> int:
         base=base,
         path=destination,
         copied=copied,
+        symlinked=symlinked,
         hook_result=hook_result,
         existing=False,
         cd_requested=cd_requested,
@@ -434,6 +449,7 @@ def print_add_result(
     hook_result: hooks.HookResult,
     existing: bool,
     cd_requested: bool,
+    symlinked: int = 0,
 ) -> None:
     if existing:
         output.print_line(f"existing worktree {branch}")
@@ -441,6 +457,8 @@ def print_add_result(
         output.print_line(f"created worktree {branch} from {base}")
     output.print_line(f"path: {path}")
     output.print_line(f"copied: ignored={copied.ignored} untracked={copied.untracked}")
+    if symlinked:
+        output.print_line(f"symlinked: {symlinked}")
     if hook_result.skipped:
         output.print_line("hook post-create: skipped")
     else:
@@ -522,16 +540,21 @@ def worktrees_root(repo_root: Path, config: config_module.Config) -> Path | None
     return root.resolve()
 
 
-def local_copy_exclude_paths(repo: git.RepoContext, config: config_module.Config) -> list[Path]:
-    source_root = repo.current_root.resolve()
+def local_copy_exclude_paths(
+    repo: git.RepoContext,
+    config: config_module.Config,
+    *,
+    source_root: Path | None = None,
+) -> list[Path]:
+    resolved_source = (source_root or repo.current_root).resolve()
     exclude_paths: list[Path] = []
 
     configured_root = worktrees_root(repo.main_root, config)
     if configured_root is not None:
-        append_relative_exclude_path(exclude_paths, configured_root, source_root)
+        append_relative_exclude_path(exclude_paths, configured_root, resolved_source)
 
     for worktree in repo.worktrees:
-        append_relative_exclude_path(exclude_paths, worktree.path, source_root)
+        append_relative_exclude_path(exclude_paths, worktree.path, resolved_source)
 
     return exclude_paths
 
@@ -952,6 +975,8 @@ def handle_config(args: argparse.Namespace) -> int:
         value = config_module.parse_config_value(args.value)
         if args.key == "defaults.copyExclude":
             config_module.require_str_list(args.key, value)
+        elif args.key == "defaults.symlinkLocal":
+            copy_module.resolve_symlink_paths(config_module.require_str_list(args.key, value))
         config_module.set_nested(persisted, args.key, value)
         config_module.write_config_file(path, persisted)
         return int(ExitCode.SUCCESS)
@@ -988,6 +1013,7 @@ CONFIG_DESCRIPTIONS = {
     "defaults.fetch": "Fetch the base remote before creating a worktree.",
     "defaults.copyLocal": "Copy ignored and untracked local files into new worktrees.",
     "defaults.copyExclude": "Git-ignore patterns omitted from all local-copy modes.",
+    "defaults.symlinkLocal": "Repo-relative paths symlinked to the main worktree instead of copied.",
     "defaults.deleteBranch": "Delete the local branch when deleting a worktree.",
     "hooks.postCreate": "Command or script run after creating a worktree.",
     "hooks.preDelete": "Command or script run before deleting a worktree.",
@@ -1080,10 +1106,11 @@ set -eu
 set -eu
 
 # Runs inside the worktree before deletion.
-# Example: copy local agent artifacts back to the main worktree.
+# Tip: prefer `defaults.symlinkLocal = [".local"]` to share local artifacts across worktrees.
+# Example (when keeping `.local` copied per worktree): sync newer artifacts back to main.
 # if [ -d "$WT_WORKTREE_PATH/.local" ]; then
 #   mkdir -p "$WT_REPO_ROOT/.local"
-#   rsync -a "$WT_WORKTREE_PATH/.local/" "$WT_REPO_ROOT/.local/"
+#   rsync -au "$WT_WORKTREE_PATH/.local/" "$WT_REPO_ROOT/.local/"
 # fi
 :
 """

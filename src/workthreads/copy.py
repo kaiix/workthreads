@@ -10,7 +10,7 @@ import shutil
 import stat
 import sys
 
-from .errors import WTError
+from .errors import UsageError, WTError
 from . import git
 
 
@@ -34,6 +34,102 @@ class CopySelection:
         ignored = sum(1 for category in self.files.values() if category == "ignored")
         untracked = sum(1 for category in self.files.values() if category == "untracked")
         return CopyCounts(ignored=ignored, untracked=untracked)
+
+
+def resolve_symlink_paths(
+    raw_paths: Iterable[str],
+    *,
+    exclude_paths: Iterable[Path] = (),
+) -> tuple[Path, ...]:
+    normalized: list[Path] = []
+    seen: set[Path] = set()
+    exclude_set = frozenset(exclude_paths)
+
+    for raw in raw_paths:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith(("/", "\\")):
+            raise UsageError(
+                f"defaults.symlinkLocal entries must be repo-relative paths: {raw!r}",
+                hint="use a relative path such as '.local' or 'api/target'",
+            )
+        normalized_str = cleaned.replace("\\", "/").rstrip("/")
+        if not normalized_str:
+            raise UsageError(
+                f"defaults.symlinkLocal entries must be repo-relative paths: {raw!r}",
+                hint="use a relative path such as '.local' or 'api/target'",
+            )
+        path = Path(normalized_str)
+        if path.is_absolute() or not path.parts or path == Path(".") or ".." in path.parts:
+            raise UsageError(
+                f"defaults.symlinkLocal entries must stay within the repository: {raw!r}",
+                hint="use a relative path without '..' segments",
+            )
+        if not should_copy(path, exclude_paths=exclude_set):
+            raise UsageError(
+                f"cannot symlink reserved path in defaults.symlinkLocal: {raw!r}",
+                hint="remove .git, .worktrees, .workthreads, or worktree paths from defaults.symlinkLocal",
+            )
+        if path not in seen:
+            seen.add(path)
+            normalized.append(path)
+
+    selected_set = frozenset(normalized)
+    return tuple(
+        path
+        for path in normalized
+        if not any(parent in selected_set for parent in path.parents)
+    )
+
+
+def symlink_local_paths(
+    main_root: Path,
+    destination_root: Path,
+    relative_paths: Iterable[Path],
+    *,
+    overwrite: bool,
+) -> int:
+    resolved_main = main_root.resolve()
+    linked = 0
+    needs_exclude: list[Path] = []
+
+    for relative_path in relative_paths:
+        source = resolved_main / relative_path
+        if not source.exists():
+            continue
+
+        destination = destination_root / relative_path
+        try:
+            destination_mode = destination.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        else:
+            if not overwrite:
+                raise WTError(
+                    f"destination already exists while symlinking local path: {destination}",
+                    hint="pass --overwrite to replace existing files or remove the path from defaults.symlinkLocal",
+                )
+            if stat.S_ISDIR(destination_mode):
+                shutil.rmtree(destination)
+            else:
+                destination.unlink()
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(source, target_is_directory=source.is_dir())
+        linked += 1
+
+        # Directory-only .gitignore rules (e.g. `/.local/`) do not match symlinks.
+        # Record an anchored exclude rule in .git/info/exclude so the new worktree stays clean.
+        if (
+            source.is_dir()
+            and git.is_ignored(relative_path, resolved_main)
+            and not git.is_ignored(relative_path, destination_root)
+        ):
+            needs_exclude.append(relative_path)
+
+    if needs_exclude:
+        git.ensure_info_exclude(resolved_main, needs_exclude)
+
+    return linked
 
 
 def select_local_files(
