@@ -458,7 +458,8 @@ def handle_delete(args: argparse.Namespace) -> int:
     if not git.is_worktree_available(target):
         raise unavailable_worktree_error(target)
 
-    dirty = git.is_dirty(target.path)
+    hook_command = None if args.skip_hooks else (args.pre_delete or config.get_str("hooks.preDelete"))
+    dirty = git.is_dirty(target.path) if (not args.force or hook_command) else False
     force_remove = args.force
     if dirty and not args.force:
         if sys.stdin.isatty():
@@ -473,26 +474,24 @@ def handle_delete(args: argparse.Namespace) -> int:
             )
 
     hook_result = hooks.HookResult(command=None, exit_code=None, skipped=True)
-    if not args.skip_hooks:
-        hook_command = args.pre_delete or config.get_str("hooks.preDelete")
-        if hook_command:
-            with output.status("running pre-delete hook"):
-                hook_result = hooks.run_hook(
-                    hook_command,
+    if hook_command:
+        with output.status("running pre-delete hook"):
+            hook_result = hooks.run_hook(
+                hook_command,
+                event="pre-delete",
+                cwd=target.path,
+                env=hooks.hook_env(
                     event="pre-delete",
-                    cwd=target.path,
-                    env=hooks.hook_env(
-                        event="pre-delete",
-                        repo_root=repo.main_root,
-                        worktree_path=target.path,
-                        worktree_name=target.name,
-                        branch=target.branch,
-                        base=None,
-                        dirty=dirty,
-                    ),
-                    shell=config.get_str("hooks.shell"),
-                    timeout_seconds=config.get_int("hooks.timeoutSeconds"),
-                )
+                    repo_root=repo.main_root,
+                    worktree_path=target.path,
+                    worktree_name=target.name,
+                    branch=target.branch,
+                    base=None,
+                    dirty=dirty,
+                ),
+                shell=config.get_str("hooks.shell"),
+                timeout_seconds=config.get_int("hooks.timeoutSeconds"),
+            )
 
     with output.status("removing worktree"):
         git.remove_worktree(target.path, repo.main_root, force=force_remove)

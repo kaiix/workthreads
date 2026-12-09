@@ -4,7 +4,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import os
+import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 
 from .errors import WTError, UsageError
 
@@ -257,7 +261,171 @@ def add_worktree(branch: str, path: Path, base: str, cwd: Path | str) -> None:
     run_git(["worktree", "add", "-b", branch, str(path), base], cwd=cwd)
 
 
+_BACKGROUND_RMTREE_SCRIPT = """
+import os, shutil, stat, sys
+
+def _make_writable(target: str) -> None:
+    if not os.path.islink(target):
+        mode = os.lstat(target).st_mode
+        os.chmod(target, mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+
+def _onexc(func, target, _exc):
+    try:
+        parent = os.path.dirname(target)
+        if parent:
+            _make_writable(parent)
+        _make_writable(target)
+        func(target)
+    except OSError:
+        pass
+
+shutil.rmtree(sys.argv[1], onexc=_onexc)
+""".strip()
+
+
+def _same_volume_temp_dir(path: Path) -> Path | None:
+    try:
+        target_dev = os.stat(path).st_dev
+    except OSError:
+        return None
+    seen: set[Path] = set()
+    for candidate in (Path(tempfile.gettempdir()), Path("/tmp")):
+        try:
+            resolved = candidate.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if os.stat(resolved).st_dev == target_dev:
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_worktree_admin_dir(path: Path, cwd: Path | str) -> Path | None:
+    git_file = path / ".git"
+    if not git_file.is_file() or git_file.is_symlink():
+        return None
+    try:
+        first_line = git_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first_line.startswith("gitdir:"):
+        return None
+
+    raw_admin = first_line.removeprefix("gitdir:").strip()
+    admin_dir = Path(raw_admin)
+    if not admin_dir.is_absolute():
+        admin_dir = path / admin_dir
+    try:
+        admin_dir = admin_dir.resolve()
+        worktrees_admin_root = (common_dir(cwd) / "worktrees").resolve()
+    except (OSError, WTError):
+        return None
+
+    if admin_dir.parent != worktrees_admin_root or not admin_dir.is_dir():
+        return None
+
+    gitdir_backlink = admin_dir / "gitdir"
+    if not gitdir_backlink.is_file():
+        return None
+    try:
+        recorded = Path(gitdir_backlink.read_text(encoding="utf-8").strip())
+        if not recorded.is_absolute():
+            recorded = admin_dir / recorded
+        if recorded.resolve() != git_file.resolve():
+            return None
+    except OSError:
+        return None
+    return admin_dir
+
+
+def _rmtree_force(path: Path) -> None:
+    def _onexc(func, target: str, _exc: BaseException) -> None:
+        try:
+            parent = os.path.dirname(target)
+            if parent and not os.path.islink(parent):
+                os.chmod(parent, os.lstat(parent).st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            if not os.path.islink(target):
+                os.chmod(target, os.lstat(target).st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=_onexc)
+
+
+def _spawn_background_rmtree(trash_dir: Path, *, temp_root: Path) -> None:
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", _BACKGROUND_RMTREE_SCRIPT, str(trash_dir)],
+            cwd=str(temp_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        _rmtree_force(trash_dir)
+
+
+def _try_fast_remove_worktree(path: Path, cwd: Path | str, *, force: bool) -> bool:
+    if os.name != "posix":
+        return False
+    admin_dir = _resolve_worktree_admin_dir(path, cwd)
+    if admin_dir is None:
+        return False
+    # Delegate locked worktrees and repos with submodules to `git worktree remove`
+    # so Git's native safety checks and error messages are preserved.
+    if (admin_dir / "locked").exists():
+        return False
+    if (path / ".gitmodules").exists() or (admin_dir / "modules").exists():
+        return False
+    if not force and is_dirty(path):
+        return False
+
+    temp_root = _same_volume_temp_dir(path)
+    if temp_root is None:
+        return False
+
+    try:
+        trash_dir = Path(tempfile.mkdtemp(prefix="wt-trash-", dir=str(temp_root)))
+    except OSError:
+        return False
+
+    staged_path = trash_dir / "worktree"
+    try:
+        os.rename(path, staged_path)
+    except OSError:
+        try:
+            trash_dir.rmdir()
+        except OSError:
+            pass
+        return False
+
+    try:
+        shutil.rmtree(admin_dir)
+    except OSError:
+        try:
+            os.rename(staged_path, path)
+            trash_dir.rmdir()
+        except OSError:
+            pass
+        return False
+
+    try:
+        admin_dir.parent.rmdir()
+    except OSError:
+        pass
+
+    _spawn_background_rmtree(trash_dir, temp_root=temp_root)
+    return True
+
+
 def remove_worktree(path: Path, cwd: Path | str, *, force: bool = False) -> None:
+    if _try_fast_remove_worktree(path, cwd, force=force):
+        return
     args = ["worktree", "remove"]
     if force:
         args.append("--force")

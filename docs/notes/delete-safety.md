@@ -2,7 +2,7 @@
 
 Status: active
 Surface: delete
-Verified against: src/workthreads/cli.py, src/workthreads/git.py, tests/test_workflows.py
+Verified against: src/workthreads/cli.py, src/workthreads/git.py, tests/test_delete.py, tests/test_workflows.py
 
 ## Common examples
 
@@ -42,7 +42,7 @@ hint: run `wt delete <branch-or-path>` from the main worktree, or cd into a link
    - Ask for confirmation in a TTY.
    - Fail in non-interactive mode.
 5. Run the pre-delete hook.
-6. Run `git worktree remove <path>`.
+6. Remove the worktree (on POSIX when the system temp directory shares the same filesystem and the worktree is neither locked nor using submodules, atomically rename it into a `0700` temp directory, remove its `.git/worktrees/<id>` admin directory, and delete the staged directory in a detached background process; otherwise fall back to synchronous `git worktree remove`).
 7. Keep or delete the local branch according to flags/config.
 8. Print the result.
 
