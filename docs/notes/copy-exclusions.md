@@ -78,11 +78,11 @@ Exclusions must be resolved before file copying starts. Unwanted files must neve
 
 Keep Git responsible for both candidate discovery and exclusion matching:
 
-1. Select ignored files with the existing standard-ignore query.
-2. Select untracked files with the existing query.
-3. When `copyExclude` is non-empty, run a separate `git ls-files --others --ignored` query using only the configured `--exclude` patterns.
-4. Subtract those matched paths from both candidate sets.
-5. Apply the existing unconditional path exclusions and copy the remaining paths.
+1. Select ignored entries with `git ls-files -z --others -i --exclude-standard --directory` (dropping non-ignored parent directories whose ignored children are also listed).
+2. Select untracked files with `git ls-files -z --others --exclude-standard`.
+3. When `copyExclude` is non-empty, run a separate `git ls-files -z --others --ignored --directory` query using only the configured `--exclude` patterns.
+4. Exclude any candidate that matches or lies under an excluded path, and retain nested exclusions that fall inside a selected directory so directory copying prunes them without traversing excluded subtrees.
+5. Apply the existing unconditional safety exclusions (both via negative Git pathspecs and during directory copying) and copy the remaining entries.
 
 This preserves Git-ignore semantics, including ordered negation, without adding a matching dependency. The extra Git query should be skipped for an empty pattern list.
 

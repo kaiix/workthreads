@@ -50,29 +50,70 @@ def select_local_files(
     normalized_exclude_paths = tuple(
         path for path in exclude_paths if os.name == "nt" or should_copy(path)
     )
-    excluded_files = (
-        set(git.files_matching_exclude_patterns(source_root, exclude_patterns))
-        if copy_ignored or copy_untracked
-        else set()
+    if not (copy_ignored or copy_untracked):
+        return CopySelection(files=files, exclude_paths=normalized_exclude_paths)
+
+    git_exclude_paths = (
+        Path(".worktrees"),
+        Path(".workthreads"),
+        *normalized_exclude_paths,
     )
+    pattern_excluded = (
+        git.files_matching_exclude_patterns(
+            source_root,
+            exclude_patterns,
+            exclude_paths=git_exclude_paths,
+        )
+        if exclude_patterns
+        else []
+    )
+    all_excluded = frozenset((*normalized_exclude_paths, *pattern_excluded))
+
     if copy_ignored:
-        for path in git.ignored_files(source_root):
-            if path not in excluded_files and should_copy(path, exclude_paths=normalized_exclude_paths):
+        for path in git.ignored_files(source_root, exclude_paths=git_exclude_paths):
+            if should_copy(path, exclude_paths=all_excluded):
                 files[path] = "ignored"
     if copy_untracked:
-        for path in git.untracked_files(source_root):
-            if (
-                path not in excluded_files
-                and should_copy(path, exclude_paths=normalized_exclude_paths)
-                and path not in files
-            ):
+        for path in git.untracked_files(source_root, exclude_paths=git_exclude_paths):
+            if should_copy(path, exclude_paths=all_excluded) and path not in files:
                 files[path] = "untracked"
-    return CopySelection(files=files, exclude_paths=normalized_exclude_paths)
+
+    nested_pattern_excludes = _nested_excludes_for_selection(files, pattern_excluded)
+    final_exclude_paths = (
+        (*normalized_exclude_paths, *nested_pattern_excludes)
+        if nested_pattern_excludes
+        else normalized_exclude_paths
+    )
+    return CopySelection(files=files, exclude_paths=final_exclude_paths)
+
+
+def _nested_excludes_for_selection(
+    selected: dict[Path, str],
+    pattern_excluded: list[Path],
+) -> tuple[Path, ...]:
+    if not selected or not pattern_excluded:
+        return ()
+    pattern_set = frozenset(pattern_excluded)
+    nested: list[Path] = []
+    for path in pattern_excluded:
+        if any(parent in pattern_set for parent in path.parents):
+            continue
+        if any(parent in selected for parent in path.parents):
+            nested.append(path)
+    return tuple(nested)
+
+
+def _is_path_excluded(path: Path, excluded: frozenset[Path] | set[Path]) -> bool:
+    if not excluded:
+        return False
+    return path in excluded or any(parent in excluded for parent in path.parents)
 
 
 def should_copy(path: Path, *, exclude_paths: Iterable[Path] = ()) -> bool:
     if any(part in EXCLUDED_COPY_PARTS for part in path.parts):
         return False
+    if isinstance(exclude_paths, (frozenset, set)):
+        return not _is_path_excluded(path, exclude_paths)
     return not any(
         path == excluded_path or path.is_relative_to(excluded_path)
         for excluded_path in exclude_paths
@@ -99,13 +140,14 @@ def copy_selected_files(
 
     counts = {"ignored": 0, "untracked": 0}
     prepared_parents: set[Path] | None = None if overwrite else set()
+    exclude_set = frozenset(selection.exclude_paths)
     for relative_path, category in selection.files.items():
         copy_one(
             source_root / relative_path,
             destination_root / relative_path,
             overwrite=overwrite,
             relative_path=relative_path,
-            exclude_paths=selection.exclude_paths,
+            exclude_paths=exclude_set,
             on_clone_fallback=report_clone_fallback,
             prepared_parents=prepared_parents,
         )
@@ -147,15 +189,66 @@ def copy_one(
     if stat.S_ISLNK(source_mode):
         destination.symlink_to(source.readlink())
     elif stat.S_ISDIR(source_mode):
+        exclude_set = (
+            exclude_paths
+            if isinstance(exclude_paths, frozenset)
+            else frozenset(exclude_paths)
+        )
         copy_tree(
             source,
             destination,
             relative_path=relative_path,
-            exclude_paths=exclude_paths,
+            exclude_paths=exclude_set,
             on_clone_fallback=on_clone_fallback,
         )
     else:
         copy_file(source, destination, on_clone_fallback=on_clone_fallback)
+
+
+def _find_blocked_directories(
+    source: Path,
+    relative_path: Path | None,
+    exclude_paths: frozenset[Path],
+) -> set[str]:
+    """Return directory paths under source that contain an excluded entry.
+
+    Directories absent from the returned set contain no built-in safety names
+    or explicit exclusions and can be cloned wholesale on macOS.
+    """
+    blocked: set[str] = set()
+    source_str = str(source)
+    exclude_abs: set[str] = set()
+    for excluded in exclude_paths:
+        if relative_path is None:
+            rel_tail = excluded
+        elif excluded == relative_path:
+            blocked.add(source_str)
+            continue
+        elif excluded.is_relative_to(relative_path):
+            rel_tail = excluded.relative_to(relative_path)
+        else:
+            continue
+        if rel_tail.parts:
+            exclude_abs.add(os.path.join(source_str, *rel_tail.parts))
+        else:
+            blocked.add(source_str)
+
+    stack: list[tuple[str, tuple[str, ...]]] = [(source_str, ())]
+    while stack:
+        current_dir, ancestors = stack.pop()
+        next_ancestors = (*ancestors, current_dir)
+        try:
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name in EXCLUDED_COPY_PARTS or (exclude_abs and entry.path in exclude_abs):
+                        blocked.update(next_ancestors)
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, next_ancestors))
+        except OSError:
+            blocked.update(next_ancestors)
+    return blocked
 
 
 def copy_tree(
@@ -163,26 +256,54 @@ def copy_tree(
     destination: Path,
     *,
     relative_path: Path | None = None,
-    exclude_paths: Iterable[Path] = (),
+    exclude_paths: frozenset[Path] | Iterable[Path] = (),
     on_clone_fallback: Callable[[], None] | None = None,
+    blocked_dirs: set[str] | None = None,
+    allow_dir_clone: bool = True,
 ) -> None:
+    exclude_set = (
+        exclude_paths
+        if isinstance(exclude_paths, frozenset)
+        else frozenset(exclude_paths)
+    )
+    can_dir_clone = allow_dir_clone and sys.platform == "darwin"
+    if can_dir_clone and blocked_dirs is None:
+        blocked_dirs = _find_blocked_directories(source, relative_path, exclude_set)
+
+    if can_dir_clone and blocked_dirs is not None and str(source) not in blocked_dirs:
+        if try_clone_directory(source, destination):
+            return
+        can_dir_clone = False
+
     destination.mkdir()
-    for child in source.iterdir():
-        child_relative_path = (
-            relative_path / child.name
-            if relative_path is not None
-            else Path(child.name)
-        )
-        if not should_copy(child_relative_path, exclude_paths=exclude_paths):
-            continue
-        copy_one(
-            child,
-            destination / child.name,
-            overwrite=False,
-            relative_path=child_relative_path,
-            exclude_paths=exclude_paths,
-            on_clone_fallback=on_clone_fallback,
-        )
+    with os.scandir(source) as entries:
+        for entry in entries:
+            name = entry.name
+            if name in EXCLUDED_COPY_PARTS:
+                continue
+            child_relative_path = (
+                relative_path / name
+                if relative_path is not None
+                else Path(name)
+            )
+            if exclude_set and _is_path_excluded(child_relative_path, exclude_set):
+                continue
+            child_source = Path(entry.path)
+            child_destination = destination / name
+            if entry.is_symlink():
+                child_destination.symlink_to(os.readlink(entry.path))
+            elif entry.is_dir(follow_symlinks=False):
+                copy_tree(
+                    child_source,
+                    child_destination,
+                    relative_path=child_relative_path,
+                    exclude_paths=exclude_set,
+                    on_clone_fallback=on_clone_fallback,
+                    blocked_dirs=blocked_dirs,
+                    allow_dir_clone=can_dir_clone,
+                )
+            else:
+                copy_file(child_source, child_destination, on_clone_fallback=on_clone_fallback)
     shutil.copystat(source, destination, follow_symlinks=False)
 
 
@@ -197,6 +318,28 @@ def copy_file(
     if on_clone_fallback is not None:
         on_clone_fallback()
     shutil.copy2(source, destination)
+
+
+def try_clone_directory(source: Path, destination: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        clone_directory_darwin(source, destination)
+        return True
+    except AttributeError:
+        remove_partial_clone(destination)
+    except OSError as error:
+        if error.errno != errno.EEXIST:
+            remove_partial_clone(destination)
+    return False
+
+
+def clone_directory_darwin(source: Path, destination: Path) -> None:
+    result = darwin_clonefile()(os.fsencode(source), os.fsencode(destination), 0)
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), str(destination))
+    shutil.copystat(source, destination, follow_symlinks=False)
 
 
 def try_clone_file(source: Path, destination: Path) -> bool:

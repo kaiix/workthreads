@@ -270,19 +270,79 @@ def delete_branch(branch: str, cwd: Path | str, *, force: bool = True) -> None:
     run_git(["branch", flag, branch], cwd=cwd)
 
 
-def ignored_files(cwd: Path | str) -> list[Path]:
-    result = run_git(["ls-files", "--others", "-i", "--exclude-standard"], cwd=cwd)
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+def _exclude_pathspecs(exclude_paths: Iterable[Path]) -> list[str]:
+    specs = list(
+        dict.fromkeys(
+            f":(exclude,literal){path.as_posix()}"
+            for path in exclude_paths
+            if path.parts
+        )
+    )
+    if not specs:
+        return []
+    return ["--", ".", *specs]
 
 
-def untracked_files(cwd: Path | str) -> list[Path]:
-    result = run_git(["ls-files", "--others", "--exclude-standard"], cwd=cwd)
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+def _parse_nul_paths(output: str) -> list[Path]:
+    return [Path(entry.rstrip("/")) for entry in output.split("\0") if entry]
 
 
-def files_matching_exclude_patterns(cwd: Path | str, patterns: Iterable[str]) -> list[Path]:
+def _drop_ancestor_paths(paths: list[Path]) -> list[Path]:
+    ancestors: set[Path] = set()
+    for path in paths:
+        ancestors.update(path.parents)
+    return [path for path in paths if path not in ancestors]
+
+
+def ignored_files(cwd: Path | str, *, exclude_paths: Iterable[Path] = ()) -> list[Path]:
+    result = run_git(
+        [
+            "ls-files",
+            "-z",
+            "--others",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            *_exclude_pathspecs(exclude_paths),
+        ],
+        cwd=cwd,
+    )
+    return _drop_ancestor_paths(_parse_nul_paths(result.stdout))
+
+
+def untracked_files(cwd: Path | str, *, exclude_paths: Iterable[Path] = ()) -> list[Path]:
+    result = run_git(
+        [
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            *_exclude_pathspecs(exclude_paths),
+        ],
+        cwd=cwd,
+    )
+    return _parse_nul_paths(result.stdout)
+
+
+def files_matching_exclude_patterns(
+    cwd: Path | str,
+    patterns: Iterable[str],
+    *,
+    exclude_paths: Iterable[Path] = (),
+) -> list[Path]:
     exclude_args = [f"--exclude={pattern}" for pattern in patterns]
     if not exclude_args:
         return []
-    result = run_git(["ls-files", "--others", "--ignored", *exclude_args], cwd=cwd)
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+    result = run_git(
+        [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--directory",
+            *exclude_args,
+            *_exclude_pathspecs(exclude_paths),
+        ],
+        cwd=cwd,
+    )
+    return _parse_nul_paths(result.stdout)

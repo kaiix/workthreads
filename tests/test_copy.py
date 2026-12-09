@@ -225,3 +225,175 @@ def test_darwin_clone_keeps_permissions_and_timestamps(tmp_path: Path, mode: int
     assert cloned.st_mtime_ns == original.st_mtime_ns
     destination.write_text("changed", encoding="utf-8")
     assert source.read_text(encoding="utf-8") == "original"
+
+
+def test_select_and_copy_handles_ignored_directories_nested_gitignore_and_mixed_dirs(
+    tmp_path: Path,
+) -> None:
+    repo = init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text(
+        "cache/\nonly_ign/*.ign\nmixed/*.ign\ntracked_ign/\n",
+        encoding="utf-8",
+    )
+    (repo / "tracked_ign").mkdir()
+    (repo / "tracked_ign" / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    run_git(["add", ".gitignore"], cwd=repo)
+    run_git(["add", "-f", "tracked_ign/tracked.txt"], cwd=repo)
+    run_git(["commit", "-m", "configure ignore patterns"], cwd=repo)
+
+    (repo / "cache" / "sub").mkdir(parents=True)
+    (repo / "cache" / "sub" / "data.bin").write_text("cached\n", encoding="utf-8")
+    (repo / "only_ign").mkdir()
+    (repo / "only_ign" / "a.ign").write_text("ignored\n", encoding="utf-8")
+    (repo / "self_ign" / "nested").mkdir(parents=True)
+    (repo / "self_ign" / ".gitignore").write_text("*\n", encoding="utf-8")
+    (repo / "self_ign" / "nested" / "item.bin").write_text("self-ignored\n", encoding="utf-8")
+    (repo / "tracked_ign" / "local.txt").write_text("local-only\n", encoding="utf-8")
+    (repo / "mixed").mkdir()
+    (repo / "mixed" / "a.ign").write_text("mixed-ignored\n", encoding="utf-8")
+    (repo / "mixed" / "b.txt").write_text("mixed-untracked\n", encoding="utf-8")
+
+    ignored_only = select_local_files(repo, copy_ignored=True, copy_untracked=False)
+    assert Path("cache") in ignored_only.files
+    assert Path("only_ign") not in ignored_only.files
+    assert Path("self_ign") not in ignored_only.files
+    assert Path("tracked_ign") not in ignored_only.files
+    assert Path("mixed/b.txt") not in ignored_only.files
+
+    dest_ignored = tmp_path / "dest-ignored"
+    (dest_ignored / "tracked_ign").mkdir(parents=True)
+    (dest_ignored / "tracked_ign" / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    copy_selected_files(repo, dest_ignored, ignored_only, overwrite=False)
+
+    assert (dest_ignored / "cache" / "sub" / "data.bin").read_text(encoding="utf-8") == "cached\n"
+    assert (dest_ignored / "only_ign" / "a.ign").read_text(encoding="utf-8") == "ignored\n"
+    assert (dest_ignored / "self_ign" / "nested" / "item.bin").read_text(encoding="utf-8") == "self-ignored\n"
+    assert (dest_ignored / "tracked_ign" / "tracked.txt").read_text(encoding="utf-8") == "tracked\n"
+    assert (dest_ignored / "tracked_ign" / "local.txt").read_text(encoding="utf-8") == "local-only\n"
+    assert (dest_ignored / "mixed" / "a.ign").read_text(encoding="utf-8") == "mixed-ignored\n"
+    assert not (dest_ignored / "mixed" / "b.txt").exists()
+
+    untracked_only = select_local_files(repo, copy_ignored=False, copy_untracked=True)
+    assert untracked_only.files == {Path("mixed/b.txt"): "untracked"}
+
+
+def test_copy_exclude_filters_nested_paths_inside_ignored_directories(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text(".local/\nall_dropped/\n", encoding="utf-8")
+    run_git(["add", ".gitignore"], cwd=repo)
+    run_git(["commit", "-m", "ignore local dirs"], cwd=repo)
+
+    (repo / ".local" / "fit-check").mkdir(parents=True)
+    (repo / ".local" / "fit-check" / "big.json").write_text("skip\n", encoding="utf-8")
+    (repo / ".local" / "logs").mkdir(parents=True)
+    (repo / ".local" / "logs" / "debug.log").write_text("skip\n", encoding="utf-8")
+    (repo / ".local" / "logs" / "important.log").write_text("keep\n", encoding="utf-8")
+    (repo / ".local" / "notes").mkdir(parents=True)
+    (repo / ".local" / "notes" / "memo.txt").write_text("memo\n", encoding="utf-8")
+    (repo / ".local" / "config.json").write_text("{}\n", encoding="utf-8")
+    (repo / "all_dropped" / "sub").mkdir(parents=True)
+    (repo / "all_dropped" / "sub" / "drop.log").write_text("skip\n", encoding="utf-8")
+
+    selection = select_local_files(
+        repo,
+        copy_ignored=True,
+        copy_untracked=True,
+        exclude_patterns=(".local/fit-check/", "*.log", "!important.log"),
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    copy_selected_files(repo, destination, selection, overwrite=False)
+
+    assert (destination / ".local" / "config.json").read_text(encoding="utf-8") == "{}\n"
+    assert (destination / ".local" / "notes" / "memo.txt").read_text(encoding="utf-8") == "memo\n"
+    assert (destination / ".local" / "logs" / "important.log").read_text(encoding="utf-8") == "keep\n"
+    assert not (destination / ".local" / "fit-check").exists()
+    assert not (destination / ".local" / "logs" / "debug.log").exists()
+    assert not (destination / "all_dropped").exists()
+
+
+def test_select_and_copy_preserves_non_ascii_paths(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("本地/\n", encoding="utf-8")
+    run_git(["add", ".gitignore"], cwd=repo)
+    run_git(["commit", "-m", "ignore non-ascii dir"], cwd=repo)
+
+    (repo / "本地").mkdir()
+    (repo / "本地" / "配置.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (repo / "草稿.txt").write_text("hello\n", encoding="utf-8")
+
+    selection = select_local_files(repo, copy_ignored=True, copy_untracked=True)
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    copy_selected_files(repo, destination, selection, overwrite=False)
+
+    assert (destination / "本地" / "配置.json").read_text(encoding="utf-8") == '{"ok": true}\n'
+    assert (destination / "草稿.txt").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_copy_tree_clones_clean_subdirectories_and_skips_nested_safety_dirs(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "source"
+    (source / "clean_dir").mkdir(parents=True)
+    (source / "clean_dir" / "item.txt").write_text("clean\n", encoding="utf-8")
+    (source / "nested_repo" / ".git").mkdir(parents=True)
+    (source / "nested_repo" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (source / "nested_repo" / "code.py").write_text("print(1)\n", encoding="utf-8")
+    (source / "link.txt").symlink_to("clean_dir/item.txt")
+
+    cloned_dirs: list[Path] = []
+
+    def fake_clone_dir(clone_source: Path, clone_destination: Path) -> bool:
+        cloned_dirs.append(clone_source)
+        clone_destination.mkdir()
+        (clone_destination / "item.txt").write_text("cloned-dir\n", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(copy_module.sys, "platform", "darwin")
+    monkeypatch.setattr(copy_module, "try_clone_directory", fake_clone_dir)
+
+    destination = tmp_path / "destination"
+    copy_one(source, destination, overwrite=False)
+
+    assert cloned_dirs == [source / "clean_dir"]
+    assert (destination / "clean_dir" / "item.txt").read_text(encoding="utf-8") == "cloned-dir\n"
+    assert (destination / "nested_repo" / "code.py").read_text(encoding="utf-8") == "print(1)\n"
+    assert not (destination / "nested_repo" / ".git").exists()
+    assert (destination / "link.txt").is_symlink()
+    assert os.readlink(destination / "link.txt") == "clean_dir/item.txt"
+
+    fallback_destination = tmp_path / "fallback"
+    monkeypatch.setattr(copy_module, "try_clone_directory", lambda _s, _d: False)
+    copy_one(source / "clean_dir", fallback_destination, overwrite=False)
+    assert (fallback_destination / "item.txt").read_text(encoding="utf-8") == "clean\n"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses Darwin clonefile")
+def test_darwin_directory_clone_preserves_symlinks_metadata_and_cow(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "sub" / "file.txt").write_text("original", encoding="utf-8")
+    (source / "link_file").symlink_to("sub/file.txt")
+    (source / "link_dir").symlink_to("sub")
+    (source / "link_broken").symlink_to("/nonexistent/target")
+    source.chmod(0o751)
+    os.utime(source, ns=(1714000000234567890, 1725000000123456789))
+    original = source.stat()
+
+    destination = tmp_path / "cloned"
+    if not copy_module.try_clone_directory(source, destination):
+        pytest.skip("test filesystem does not support Darwin clones")
+
+    cloned = destination.stat()
+    assert stat.S_IMODE(cloned.st_mode) == stat.S_IMODE(original.st_mode)
+    assert cloned.st_mtime_ns == original.st_mtime_ns
+    assert (destination / "link_file").is_symlink()
+    assert os.readlink(destination / "link_file") == "sub/file.txt"
+    assert (destination / "link_dir").is_symlink()
+    assert os.readlink(destination / "link_dir") == "sub"
+    assert (destination / "link_broken").is_symlink()
+    assert os.readlink(destination / "link_broken") == "/nonexistent/target"
+    (destination / "sub" / "file.txt").write_text("changed", encoding="utf-8")
+    assert (source / "sub" / "file.txt").read_text(encoding="utf-8") == "original"

@@ -19,14 +19,14 @@ By default, `wt add feature/payment-retry` copies ignored and untracked local fi
 
 ## Implementation rules
 
-- Use `git ls-files` to compute file sets.
+- Use `git ls-files` (with `-z` and `--directory` for ignored entries) to compute file sets without traversing large ignored trees.
 - Never parse `.gitignore` manually.
 - Never copy `.git/`.
 - Avoid copying nested worktrees, including the default `.worktrees/` directory and any configured `defaults.worktreesDir` that lives inside the source worktree.
 - Handle files, directories, and symlinks.
-- Use copy-on-write clone/reflink for regular files when the platform and filesystem support it; fall back to normal copy. On macOS, rely on `clonefile` to preserve regular-file metadata and restore set-ID bits separately when present.
+- Use copy-on-write clone/reflink for regular files when the platform and filesystem support it; fall back to normal copy. On macOS, rely on `clonefile` to preserve regular-file metadata and restore set-ID bits separately when present, and clone entire directories with `clonefile` when a single `os.scandir` pass confirms no safety-excluded names or configured exclusions lie inside.
 - When fallback first occurs, emit one highlighted stderr warning that regular copying is slower and may use additional disk space.
-- Copy directories recursively so regular files inside directories can still use clone/reflink.
+- Fall back to recursive directory copying (`os.scandir`) when a directory contains excluded descendants or when directory cloning is unavailable, so clean subdirectories and regular files inside still use clone/reflink.
 - Apply `defaults.copyExclude` to ignored and untracked selections before copying.
 - Do not overwrite existing destination files unless `--overwrite` is set.
 
